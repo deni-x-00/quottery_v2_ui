@@ -16,6 +16,8 @@ export const excludedEventIds = [
   354,
   372,
   373,
+  375,
+  381,
   391,
 ];
 export const makeJsonData = (
