@@ -1,4 +1,5 @@
 const { getDatabaseUrl, query, withTransaction } = require('./db');
+const { markets } = require('../market-reads');
 const { normalizeIdentity, pubkeyToIdentity } = require('./identity');
 const { QUOTTERY_IDENTITY } = require('./constants');
 
@@ -1106,6 +1107,36 @@ async function getEventSummary(eventId) {
   return events[0] || null;
 }
 
+async function getBtcHourly() {
+  try {
+    // create_submitted has a provisional event_id. Only list confirmed,
+    // indexed markets that the bot can open through /events/:id.
+    const result = await query(`
+      SELECT e.event_id, m.token, m.timeframe, m.currency_2, m.period_start, m.end_at,
+             m.opening_numerator, m.opening_denominator
+      FROM quottery_automation.markets m
+      JOIN events e ON e.event_id = m.event_id AND e.end_date = m.end_at
+      WHERE m.strategy = 'period_change' AND m.state = 'active'
+        AND m.token = 'BTC' AND m.timeframe = '1H'
+        AND m.period_start <= NOW() AND m.end_at > NOW()
+        AND m.opening_numerator > 0 AND m.opening_denominator > 0
+        AND e.result IS NULL AND e.archived_tick IS NULL
+      ORDER BY m.end_at, e.event_id
+    `);
+    return result.rows.map(row => ({
+      event_id: row.event_id,
+      priceToBeat: {
+        token: row.token, timeframe: row.timeframe, quoteCurrency: row.currency_2,
+        periodStart: row.period_start, periodEnd: row.end_at,
+        numerator: String(row.opening_numerator), denominator: String(row.opening_denominator),
+      },
+    }));
+  } catch (error) {
+    if (['42P01', '3F000', '42703'].includes(error?.code)) return [];
+    throw error;
+  }
+}
+
 async function getEvents(status, limit) {
   const normalizedStatus = String(status || '').trim().toLowerCase();
   const whereSql = normalizedStatus === 'archived'
@@ -1436,7 +1467,9 @@ async function handleQuotteryDbApi(req, res, requestUrl, sendJson, chainGateway 
     }
 
     if (apiParts[0] === 'event-metrics') {
-      sendJson(res, 200, await getEventMetrics(parseEventIds(requestUrl.searchParams.get('ids'))));
+      const ids = parseEventIds(requestUrl.searchParams.get('ids'));
+      const metrics = await markets.get('metrics:' + ids.join(','), 3000, () => getEventMetrics(ids), res);
+      sendJson(res, 200, metrics);
       return true;
     }
 
@@ -1446,6 +1479,13 @@ async function handleQuotteryDbApi(req, res, requestUrl, sendJson, chainGateway 
     }
 
     if (apiParts[0] === 'events' && !apiParts[1]) {
+      if (requestUrl.searchParams.get('series') === 'btc-1h') {
+        const events = await markets.get('btc-1h', 3000, getBtcHourly, res);
+        const now = Date.now();
+        const active = events.filter(e => new Date(e.priceToBeat.periodEnd).getTime() > now);
+        sendJson(res, 200, { events: active.slice(0, limit) });
+        return true;
+      }
       sendJson(res, 200, { events: await getEvents(requestUrl.searchParams.get('status'), limit) });
       return true;
     }

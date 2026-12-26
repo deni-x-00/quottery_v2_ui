@@ -132,59 +132,93 @@ export const QuotteryProvider = ({ children }) => {
     return tickInfo.tick;
   };
 
-  // Fetch all active events from the SC via Bob
-  const fetchEvents = async () => {
-    setLoading(true);
-    try {
-      const events = await fetchAllActiveEvents(bobUrl);
-      const visibleEvents = filterVisibleEvents(events);
-      const endedEvents = visibleEvents.filter((event) => isEventClosed(event));
-      const endedEventIds = endedEvents.map((event) => event.eid ?? event.eventId);
-      let indexedResults = {};
-      try {
-        const metrics = await fetchEventVolumesByIds(bobUrl, endedEventIds);
-        indexedResults = metrics.eventResults || {};
-      } catch (error) {
-        console.warn('Failed to load indexed event results:', error);
-      }
-      const missingResultEvents = endedEvents.filter((event) => {
-        const eventId = event.eid ?? event.eventId;
-        const result = indexedResults[eventId];
-        return result !== 0 && result !== 1;
-      });
-      const fallbackDetails = await runWithConcurrency(
-        missingResultEvents,
-        6,
-        async (event) => {
-          try {
-            return await getEventInfo(bobUrl, event.eid ?? event.eventId);
-          } catch (error) {
-            console.warn(`Failed to load result for event ${event.eid ?? event.eventId}:`, error);
-            return null;
-          }
-        }
-      );
-      const resultsByEventId = new Map(
-        fallbackDetails
-          .filter(Boolean)
-          .map((event) => [String(event.eid ?? event.eventId), event])
-      );
-      Object.entries(indexedResults).forEach(([eventId, result]) => {
-        if (result === 0 || result === 1) {
-          resultsByEventId.set(String(eventId), { resultByGO: result });
-        }
-      });
+  const pendingEvents = useRef(null);
+  const lastList = useRef(null);
+  const fetchEvents = useCallback(async (background = false) => {
+    if (pendingEvents.current?.url === bobUrl) return pendingEvents.current.promise;
+    const request = { url: bobUrl };
+    pendingEvents.current = request;
+    if (allEventsRef.current === null) setLoading(true);
+    request.promise = load();
+    return request.promise;
 
-      setAllEvents(visibleEvents.map((event) => {
-        const details = resultsByEventId.get(String(event.eid ?? event.eventId));
-        return details ? { ...event, ...details } : event;
-      }));
-    } catch (error) {
-      console.error('Error fetching events via Bob:', error);
-      setAllEvents([]);
+    async function load() {
+      try {
+        const last = lastList.current;
+        const ids = background && last?.url === bobUrl && Date.now() - last.at < 30000
+          ? last.ids : null;
+        const events = await fetchAllActiveEvents(bobUrl, true, ids);
+        if (pendingEvents.current !== request || !events) return;
+        lastList.current = { url: bobUrl, at: Date.now(), ids: events.map(e => e.eid) };
+        const visibleEvents = filterVisibleEvents(events);
+        // Publish the list before waiting on archived results. Keep matching
+        // results visible during refresh without restarting metrics on every poll.
+        const previous = new Map((last?.url === bobUrl ? allEventsRef.current || [] : []).map(e => [e.eid, e]));
+        const initial = visibleEvents.map(e => {
+          const old = previous.get(e.eid);
+          return old && Object.keys(e).every(key => old[key] === e[key]) ? old : e;
+        });
+        setAllEvents(prev => prev?.length === initial.length && initial.every((e, i) => e === prev[i])
+          ? prev : initial);
+        setLoading(false);
+        const endedEvents = visibleEvents.filter((event) => isEventClosed(event));
+        if (!endedEvents.length) return;
+        const endedEventIds = endedEvents.map((event) => event.eid ?? event.eventId);
+        let indexedResults = {};
+        try {
+          const metrics = await fetchEventVolumesByIds(bobUrl, endedEventIds);
+          indexedResults = metrics.eventResults || {};
+        } catch (error) {
+          console.warn('Failed to load indexed event results:', error);
+        }
+        const missingResultEvents = endedEvents.filter((event) => {
+          const eventId = event.eid ?? event.eventId;
+          const result = indexedResults[eventId];
+          return result !== 0 && result !== 1;
+        });
+        const fallbackDetails = await runWithConcurrency(
+          missingResultEvents,
+          6,
+          async (event) => {
+            try {
+              return await getEventInfo(bobUrl, event.eid ?? event.eventId, true);
+            } catch (error) {
+              console.warn(`Failed to load result for event ${event.eid ?? event.eventId}:`, error);
+              return null;
+            }
+          }
+        );
+        const resultsByEventId = new Map(
+          fallbackDetails
+            .filter(Boolean)
+            .map((event) => [String(event.eid ?? event.eventId), event])
+        );
+        Object.entries(indexedResults).forEach(([eventId, result]) => {
+          if (result === 0 || result === 1) {
+            resultsByEventId.set(String(eventId), { resultByGO: result });
+          }
+        });
+
+        if (pendingEvents.current !== request) return;
+        let changed = false;
+        const resolved = initial.map((event) => {
+          const details = resultsByEventId.get(String(event.eid ?? event.eventId));
+          if (!details || details.resultByGO === event.resultByGO) return event;
+          changed = true;
+          return { ...event, ...details };
+        });
+        if (changed) setAllEvents(resolved);
+      } catch (error) {
+        console.error('Error fetching events via Bob:', error);
+        if (pendingEvents.current === request) setAllEvents(prev => prev ?? []);
+      } finally {
+        if (pendingEvents.current === request) {
+          pendingEvents.current = null;
+          setLoading(false);
+        }
+      }
     }
-    setLoading(false);
-  };
+  }, [bobUrl]);
 
   // Fetch user balance (approved GARTH) and positions
   const fetchBalance = async (publicId) => {

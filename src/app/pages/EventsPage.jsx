@@ -156,17 +156,10 @@ function EventsPage() {
 
   useEffect(() => {
     if (!isConnected) return;
-    const loadEvents = async () => {
-      setIsFilterLoading(true);
-      try {
-        await fetchEvents();
-      } finally {
-        setIsFilterLoading(false);
-      }
-    };
-    loadEvents();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isConnected]);
+    fetchEvents();
+    const timer = setInterval(() => { if (!document.hidden) fetchEvents(true); }, 10000);
+    return () => clearInterval(timer);
+  }, [isConnected, fetchEvents]);
 
   const handleRefresh = async () => {
     if (selectedView === EVENT_VIEW.ARCHIVE) {

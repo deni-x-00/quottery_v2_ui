@@ -3,6 +3,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const { markets, displayTtl, listenForMarketUpdates } = require('./market-reads');
 
 const PORT = Number(process.env.PORT || 40421);
 const BOB_TARGET_URL = process.env.BOB_TARGET_URL;
@@ -72,6 +73,8 @@ const bobTargets = bobTargetUrls.map((targetUrl, index) => {
 });
 
 let sourceCache = { at: 0, source: 'bob', bobTargetIndex: 0, tickInfo: null };
+let sourcePending = null;
+let lastQueryAt = 0;
 let statusCache = { at: 0, body: null, pending: null };
 let queryHealthCache = {
   at: 0,
@@ -96,6 +99,13 @@ function setCorsHeaders(res) {
 }
 
 function sendJson(res, statusCode, body) {
+  if (res.startedAt) {
+    const ms = Date.now() - res.startedAt;
+    res.appendHeader('Server-Timing', `api;dur=${ms}`);
+    if (ms >= 500 || process.env.QUOTTERY_PERF_LOG === '1') {
+      console.log(`[perf] ${res.perfRoute} status=${statusCode} ms=${ms} cache=${res.getHeader('X-Market-Cache') || '-'} timing=${res.getHeader('Server-Timing')}`);
+    }
+  }
   setCorsHeaders(res);
   res.writeHead(statusCode, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -457,10 +467,10 @@ async function getBobStatus(target) {
   }
 }
 
-async function getPublicTick() {
+async function getPublicTick(timeoutMs) {
   for (const { url, parse } of PUBLIC_TICK_URLS) {
     try {
-      const data = await getJsonFromUrl(url);
+      const data = await getJsonFromUrl(url, timeoutMs);
       const tick = Number(parse(data));
       if (Number.isFinite(tick) && tick > 0) return { tick, source: url };
     } catch {
@@ -495,15 +505,25 @@ function pickStatusResponse(data) {
   }, {});
 }
 
-async function getPreferredDataSource() {
+async function getPreferredDataSource(display = false) {
   const now = Date.now();
   if (sourceCache.tickInfo && now - sourceCache.at < SOURCE_CACHE_MS) {
     return sourceCache;
   }
+  if (!sourcePending) {
+    sourcePending = refreshDataSource().finally(() => { sourcePending = null; });
+  }
+  if (display && sourceCache.tickInfo && now - sourceCache.at < SOURCE_CACHE_MS + 3000) {
+    sourcePending.catch(() => {});
+    return sourceCache;
+  }
+  return sourcePending;
+}
 
+async function refreshDataSource() {
   const [bobStatuses, publicTickInfo] = await Promise.all([
     Promise.all(bobTargets.map((target) => getBobProcessedTick(target))),
-    getPublicTick(),
+    getPublicTick(BOB_STATUS_TIMEOUT_MS),
   ]);
   const publicTick = publicTickInfo.tick || 0;
   const eligibleBobStatuses = bobStatuses
@@ -519,7 +539,7 @@ async function getPreferredDataSource() {
   const bestObservedBob = [...bobStatuses].sort((a, b) => b.tick - a.tick)[0] || null;
 
   sourceCache = {
-    at: now,
+    at: Date.now(),
     source: bestBob ? 'bob' : 'public',
     bobTargetIndex: bestBob?.target.index ?? bestObservedBob?.target.index ?? 0,
     tickInfo: {
@@ -696,8 +716,10 @@ async function getTransactionForDbVerification(txHash) {
   return { source: 'public', transaction: null };
 }
 
-async function executeQuerySmartContract(funcNumber, inputHex = '') {
-  const sourceInfo = await getPreferredDataSource();
+async function executeQuerySmartContract(funcNumber, inputHex = '', display = false) {
+  const start = Date.now();
+  const sourceInfo = await getPreferredDataSource(display);
+  const selectedAt = Date.now();
 
   if (sourceInfo.source === 'bob') {
     const queryTargets = await getQueryCapableTargets(sourceInfo);
@@ -720,7 +742,7 @@ async function executeQuerySmartContract(funcNumber, inputHex = '') {
           target.index,
           ...queryHealthCache.healthyTargetIndexes.filter((index) => index !== target.index),
         ];
-        return { data, source: 'bob' };
+        return { data, source: 'bob', selectMs: selectedAt - start, queryMs: Date.now() - selectedAt };
       } catch (error) {
         queryHealthCache.healthyTargetIndexes =
           queryHealthCache.healthyTargetIndexes.filter((index) => index !== target.index);
@@ -738,6 +760,7 @@ async function executeQuerySmartContract(funcNumber, inputHex = '') {
   return {
     data: await querySmartContractViaPublicRpc(funcNumber, inputHex),
     source: 'public-rpc',
+    selectMs: selectedAt - start, queryMs: Date.now() - selectedAt,
   };
 }
 
@@ -1140,7 +1163,16 @@ async function proxyToBob(req, res) {
       && /^[0-9a-f]*$/i.test(inputHex)
     ) {
       try {
-        const result = await executeQuerySmartContract(funcNumber, inputHex);
+        lastQueryAt = Date.now();
+        res.perfRoute = 'query:' + funcNumber;
+        const ttl = payload.displayOnly === true && displayTtl(funcNumber, inputHex);
+        const result = ttl
+          ? await markets.get(`sc:${funcNumber}:${inputHex.toLowerCase()}`, ttl,
+            () => executeQuerySmartContract(funcNumber, inputHex, true), res)
+          : await executeQuerySmartContract(funcNumber, inputHex);
+        if (res.getHeader('X-Market-Cache') !== 'hit') {
+          res.setHeader('Server-Timing', `selection;dur=${result.selectMs}, ${result.source};dur=${result.queryMs}`);
+        }
         sendJson(res, 200, {
           data: result.data.toString('hex'),
           querySource: result.source,
@@ -1191,6 +1223,10 @@ async function proxyToBob(req, res) {
 
 const server = http.createServer(async (req, res) => {
   const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  if (requestUrl.pathname.startsWith('/api/')) {
+    res.startedAt = Date.now();
+    res.perfRoute = requestUrl.pathname.split('/').slice(1, 4).join('/');
+  }
 
   if (req.method === 'OPTIONS') {
     setCorsHeaders(res);
@@ -1250,7 +1286,20 @@ const server = http.createServer(async (req, res) => {
   await proxyToBob(req, res);
 });
 
-server.listen(PORT, () => {
+module.exports = server;
+if (require.main === module) server.listen(PORT, () => {
+  const db = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+  if (db && handleQuotteryDbApi) listenForMarketUpdates(db);
+  // Keep selection warm during traffic, not overnight on an idle server.
+  setInterval(async () => {
+    if (Date.now() - lastQueryAt > 60000) return;
+    try {
+      const source = await getPreferredDataSource();
+      if (source.source === 'bob') await getQueryCapableTargets(source);
+    } catch {
+      // Requests retain the existing on-demand selection and public fallback.
+    }
+  }, Math.max(1000, SOURCE_CACHE_MS)).unref();
   console.log(`Bob proxy listening on port ${PORT}`);
   console.log(`Forwarding ${BOB_PROXY_PREFIX}/* to configured Bob upstream`);
 });

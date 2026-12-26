@@ -30,7 +30,6 @@ function StartPage() {
   const { bobUrl, isConnected } = useConfig();
   const { allEvents, loading, fetchEvents } = useQuotteryContext();
   const { trackTx } = useTxTracker();
-  const [isLoadingEvents, setIsLoadingEvents] = useState(false);
   const [eventVolumes, setEventVolumes] = useState({});
   const [eventOpenOrderVolumes, setEventOpenOrderVolumes] = useState({});
   const [eventProbabilities, setEventProbabilities] = useState({});
@@ -38,17 +37,10 @@ function StartPage() {
 
   useEffect(() => {
     if (!isConnected) return;
-    const loadEvents = async () => {
-      setIsLoadingEvents(true);
-      try {
-        await fetchEvents();
-      } finally {
-        setIsLoadingEvents(false);
-      }
-    };
-    loadEvents();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isConnected]);
+    fetchEvents();
+    const timer = setInterval(() => { if (!document.hidden) fetchEvents(true); }, 10000);
+    return () => clearInterval(timer);
+  }, [isConnected, fetchEvents]);
 
   const recentEvents = useMemo(() => (
       [...(Array.isArray(allEvents) ? allEvents : [])]
@@ -114,7 +106,7 @@ function StartPage() {
     };
   }, [bobUrl, isConnected, recentEvents]);
 
-  const isLoadingOverall = loading || isLoadingEvents;
+  const isLoadingOverall = loading && !allEvents;
 
   const cardVariants = {
     initial: { scale: 0.7, opacity: 0 },

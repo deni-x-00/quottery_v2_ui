@@ -116,8 +116,11 @@ async function bobPost(bobUrl, path, payload, maxRetries = 10) {
     throw new Error('Max retries reached for pending query');
 }
 
-async function querySc(bobUrl, funcNumber, inputHex = '', contractIndex = SC_INDEX) {
-    const source = await getPreferredDataSource(bobUrl);
+async function querySc(bobUrl, funcNumber, inputHex = '', contractIndex = SC_INDEX, displayOnly = false) {
+    // The site proxy already selects a healthy query node or public RPC.
+    // Direct/custom nodes and transaction checks keep the original path.
+    const viaProxy = displayOnly && /\/api\/bob\/?$/i.test(bobUrl);
+    const source = viaProxy ? 'bob' : await getPreferredDataSource(bobUrl);
 
     if (source === 'public') {
         try {
@@ -128,7 +131,7 @@ async function querySc(bobUrl, funcNumber, inputHex = '', contractIndex = SC_IND
     }
 
     try {
-        const data = await queryScViaBob(bobUrl, funcNumber, inputHex, contractIndex);
+        const data = await queryScViaBob(bobUrl, funcNumber, inputHex, contractIndex, viaProxy);
         if (data.length > 0) {
             return data;
         }
@@ -142,15 +145,16 @@ async function querySc(bobUrl, funcNumber, inputHex = '', contractIndex = SC_IND
     }
 }
 
-async function queryScViaBob(bobUrl, funcNumber, inputHex = '', contractIndex = SC_INDEX) {
+async function queryScViaBob(bobUrl, funcNumber, inputHex = '', contractIndex = SC_INDEX, displayOnly = false) {
     const nonce = Math.floor(Math.random() * 0xffffffff) + 1;
     const payload = {
         nonce,
         scIndex: contractIndex,
         funcNumber,
         data: inputHex,
+        ...(displayOnly && { displayOnly }),
     };
-    const resp = await bobPost(bobUrl, '/querySmartContract', payload);
+    const resp = await bobPost(bobUrl, '/querySmartContract', payload, displayOnly ? 1 : 10);
     if (resp?.data) {
         return hexToBytes(resp.data);
     }
@@ -1163,9 +1167,9 @@ export async function getBasicInfo(bobUrl) {
     };
 }
 
-export async function getEventInfo(bobUrl, eventId) {
+export async function getEventInfo(bobUrl, eventId, displayOnly = false) {
     const inputHex = bytesToHex(packUint64LE(eventId));
-    const raw = await querySc(bobUrl, FUNC_GET_EVENT_INFO, inputHex);
+    const raw = await querySc(bobUrl, FUNC_GET_EVENT_INFO, inputHex, SC_INDEX, displayOnly);
     if (raw.length < 336) {
         console.warn(`GetEventInfo response too short: ${raw.length} bytes`);
         return null;
@@ -1217,8 +1221,8 @@ export async function getEventInfo(bobUrl, eventId) {
     };
 }
 
-export async function getActiveEvents(bobUrl) {
-    const raw = await querySc(bobUrl, FUNC_GET_ACTIVE, '');
+export async function getActiveEvents(bobUrl, displayOnly = false) {
+    const raw = await querySc(bobUrl, FUNC_GET_ACTIVE, '', SC_INDEX, displayOnly);
     if (raw.length < 8) {
         console.warn(`GetActiveEvent response too short: ${raw.length} bytes`);
         return { count: 0, activeIds: [] };
@@ -1239,7 +1243,7 @@ export async function getActiveEvents(bobUrl) {
 }
 
 
-export async function getEventInfoBatch(bobUrl, eventIds) {
+export async function getEventInfoBatch(bobUrl, eventIds, displayOnly = false) {
     // Pad to 64 entries
     const padded = new Array(64).fill(0);
     for (let i = 0; i < Math.min(eventIds.length, 64); i++) {
@@ -1252,7 +1256,7 @@ export async function getEventInfoBatch(bobUrl, eventIds) {
         view.setBigUint64(i * 8, BigInt(padded[i]), true);
     }
     const inputHex = bytesToHex(new Uint8Array(buf));
-    const raw = await querySc(bobUrl, FUNC_GET_EVENT_BATCH, inputHex);
+    const raw = await querySc(bobUrl, FUNC_GET_EVENT_BATCH, inputHex, SC_INDEX, displayOnly);
 
     const events = [];
     const ENTRY_SIZE = 280;
@@ -1290,11 +1294,11 @@ export async function getEventInfoBatch(bobUrl, eventIds) {
     return events;
 }
 
-export async function getOrders(bobUrl, eventId, option, isBid, offset = 0) {
+export async function getOrders(bobUrl, eventId, option, isBid, offset = 0, displayOnly = false) {
     const inputHex = bytesToHex(
         pack4xUint64LE(eventId, option, isBid ? 1 : 0, offset)
     );
-    const raw = await querySc(bobUrl, FUNC_GET_ORDERS, inputHex);
+    const raw = await querySc(bobUrl, FUNC_GET_ORDERS, inputHex, SC_INDEX, displayOnly);
 
     const orders = [];
     for (let i = 0; i < 256; i++) {
@@ -1355,17 +1359,22 @@ export async function getApprovedAmount(bobUrl, identity) {
     return readUint64LE(raw, 0);
 }
 
-export async function fetchAllActiveEvents(bobUrl) {
-    const { activeIds } = await getActiveEvents(bobUrl);
+export async function fetchAllActiveEvents(bobUrl, displayOnly = false, knownIds = null) {
+    const { activeIds } = await getActiveEvents(bobUrl, displayOnly);
+    if (knownIds && activeIds.length === knownIds.length &&
+        activeIds.every((id, i) => id === knownIds[i])) return null;
     if (!activeIds || activeIds.length === 0) return [];
 
     const allEvents = [];
 
-    // Batch in groups of 64
-    for (let i = 0; i < activeIds.length; i += 64) {
-        const batch = activeIds.slice(i, i + 64);
-        const events = await getEventInfoBatch(bobUrl, batch);
-        allEvents.push(...events);
+    // Bound parallel reads; preserve the contract's original order.
+    const parallel = displayOnly ? 3 : 1;
+    for (let i = 0; i < activeIds.length; i += 64 * parallel) {
+        const batches = [];
+        for (let j = i; j < Math.min(activeIds.length, i + 64 * parallel); j += 64) {
+            batches.push(getEventInfoBatch(bobUrl, activeIds.slice(j, j + 64), displayOnly));
+        }
+        allEvents.push(...(await Promise.all(batches)).flat());
     }
 
     return allEvents;
@@ -1373,10 +1382,10 @@ export async function fetchAllActiveEvents(bobUrl) {
 
 export async function fetchFullOrderbook(bobUrl, eventId) {
     const [bids0, asks0, bids1, asks1] = await Promise.all([
-        getOrders(bobUrl, eventId, 0, true),
-        getOrders(bobUrl, eventId, 0, false),
-        getOrders(bobUrl, eventId, 1, true),
-        getOrders(bobUrl, eventId, 1, false),
+        getOrders(bobUrl, eventId, 0, true, 0, true),
+        getOrders(bobUrl, eventId, 0, false, 0, true),
+        getOrders(bobUrl, eventId, 1, true, 0, true),
+        getOrders(bobUrl, eventId, 1, false, 0, true),
     ]);
 
     return {
